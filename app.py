@@ -59,10 +59,23 @@ function playSound(freqStart, freqEnd, duration, vol = 0.25) {
   osc.stop(now + duration);
 }
 
+// 방향키 상태 추적 (구질 100% 정확 인식)
+const keys = { ArrowUp: false, ArrowDown: false, ArrowLeft: false, ArrowRight: false };
+window.addEventListener('keydown', e => {
+  if (e.key in keys) {
+    keys[e.key] = true;
+    e.preventDefault(); // iframe 스크롤 방지
+  }
+});
+window.addEventListener('keyup', e => {
+  if (e.key in keys) keys[e.key] = false;
+});
+
 // 3D -> 2D 원근 투영
 const TABLE_HALF_W = 1.0;
 const TABLE_LEN = 1.0;
 const NET_H = 0.14;
+const GRAVITY = 0.00068;
 
 function project(x, y, z) {
   const camZ = -1.95;
@@ -75,10 +88,30 @@ function project(x, y, z) {
   return { x: sx, y: sy, s: scale };
 }
 
+// 어떤 구질/스핀으로 쳐도 목표 착탄 지점(targetX, targetZ)에 정확히 떨어지게 계산하는 함수
+function launchBallToTarget(targetX, targetZ, vzMag, spinX, topspin) {
+  const dz = targetZ - ball.z;
+  const vz = vzMag * Math.sign(dz);
+  const t = Math.max(10, Math.abs(dz / vz)); // 도착까지 걸리는 프레임 수
+
+  const gEff = GRAVITY + topspin; // 유효 중력 (탑스핀이면 더 빠르게 하강)
+  // y(t) = y0 + vy*t - 0.5*gEff*t^2 = ball.r
+  const vy = (ball.r - ball.y + 0.5 * gEff * t * t) / t;
+
+  // x(t) = x0 + vx*t + 0.5*spinX*t^2 = targetX  (횡회전 곡선 궤적)
+  const vx = (targetX - ball.x - 0.5 * spinX * t * t) / t;
+
+  ball.vx = vx;
+  ball.vy = vy;
+  ball.vz = vz;
+  ball.spinX = spinX;
+  ball.topspin = topspin;
+}
+
 const DIFFS = {
-  easy:   { name: '초급', aiSpeed: 0.018, aiPower: [0.011, 0.013], aiSpin: 0.0003, driveChance: 0.20, color: '#2878d2' },
-  normal: { name: '중급', aiSpeed: 0.030, aiPower: [0.013, 0.016], aiSpin: 0.0007, driveChance: 0.40, color: '#dc821e' },
-  hard:   { name: '고급', aiSpeed: 0.045, aiPower: [0.015, 0.019], aiSpin: 0.0011, driveChance: 0.62, color: '#c83232' }
+  easy:   { name: '초급', aiSpeed: 0.018, aiPower: [0.012, 0.014], aiSpin: 0.0003, driveChance: 0.20, color: '#2878d2' },
+  normal: { name: '중급', aiSpeed: 0.030, aiPower: [0.014, 0.017], aiSpin: 0.0006, driveChance: 0.40, color: '#dc821e' },
+  hard:   { name: '고급', aiSpeed: 0.045, aiPower: [0.016, 0.020], aiSpin: 0.0009, driveChance: 0.62, color: '#c83232' }
 };
 
 let state = 'menu';
@@ -89,12 +122,7 @@ let feedback = '', feedbackColor = '#fff', feedbackTimer = 0;
 let hitWindowStart = 0, aiServeDelay = 0;
 
 let mx = W / 2, my = H * 0.72;
-const player = {
-  x: 0, y: 0.22, z: 0.0,
-  vx: 0, vy: 0, px: 0, py: 0.22,
-  swing: 0,
-  vyHist: [] // 최근 12프레임 y속도 기록 (커트 인식 범위 확대)
-};
+const player = { x: 0, y: 0.22, z: 0.0, vx: 0, vy: 0, px: 0, swing: 0 };
 const ai = { x: 0, y: 0.22, z: 1.0, swing: 0 };
 
 const ball = {
@@ -157,6 +185,13 @@ canvas.addEventListener('mousemove', e => {
   my = e.clientY - rect.top;
 });
 
+function getPlayerShotSpin() {
+  let spinX = 0;
+  if (keys.ArrowLeft && !keys.ArrowRight) spinX = -0.00085;      // 왼쪽으로 휘어짐
+  else if (keys.ArrowRight && !keys.ArrowLeft) spinX = 0.00085;  // 오른쪽으로 휘어짐
+  return spinX;
+}
+
 canvas.addEventListener('mousedown', () => {
   initAudio();
   if (state === 'menu') {
@@ -170,16 +205,30 @@ canvas.addEventListener('mousedown', () => {
   } else if (state === 'playing') {
     player.swing = 1.0;
 
-    // 1. 플레이어 서브 (상대 코트에 무조건 안정적으로 꽂히도록 조정)
+    // 1. 플레이어 서브 (항상 상대 탁구대 안에 정확히 안착)
     if (!ball.inPlay && serveTurn === 'player') {
-      ball.inPlay = true; ball.lastHitter = 'player'; ball.shotType = 'normal';
-      ball.bouncesOnTarget = 0;
-      ball.vz = 0.015;
-      ball.vx = player.x * 0.008 + player.vx * 0.03;
-      ball.vy = 0.0145;
-      ball.spinX = Math.max(-0.0008, Math.min(0.0008, player.vx * 0.005));
-      ball.topspin = 0.00018;
-      playSound(520, 220, 0.07); showMsg('서브!', '#fff');
+      const spinX = getPlayerShotSpin();
+      const targetX = Math.max(-0.75, Math.min(0.75, player.x * 0.55));
+      const targetZ = 0.72 + Math.random() * 0.14;
+
+      ball.inPlay = true; ball.lastHitter = 'player'; ball.bouncesOnTarget = 0;
+
+      if (keys.ArrowUp) {
+        ball.shotType = 'drive';
+        launchBallToTarget(targetX, targetZ, 0.0175, spinX, 0.00050);
+        playSound(820, 190, 0.11, 0.34);
+        showMsg(spinX !== 0 ? '횡회전 드라이브 서브!' : '드라이브 서브!', '#ff7b54');
+      } else if (keys.ArrowDown) {
+        ball.shotType = 'cut';
+        launchBallToTarget(targetX, 0.64 + Math.random() * 0.1, 0.0135, spinX, -0.00030);
+        playSound(420, 280, 0.10, 0.28);
+        showMsg(spinX !== 0 ? '횡회전 커트 서브!' : '커트 서브!', '#66d9ff');
+      } else {
+        ball.shotType = 'normal';
+        launchBallToTarget(targetX, targetZ, 0.0155, spinX, 0.00018);
+        playSound(520, 220, 0.07);
+        showMsg(spinX !== 0 ? '횡회전 서브!' : '서브!', '#fff');
+      }
       return;
     }
 
@@ -191,49 +240,35 @@ canvas.addEventListener('mousedown', () => {
       }
       const dx = Math.abs(ball.x - player.x);
       const dy = Math.abs(ball.y - player.y);
-      if (dx < 0.50 && dy < 0.52) {
+      if (dx < 0.52 && dy < 0.54) {
         const rt = hitWindowStart > 0 ? Math.floor(performance.now() - hitWindowStart) : 500;
         const wasDrive = ball.shotType === 'drive';
+        const spinX = getPlayerShotSpin();
+        const spinLabel = spinX < 0 ? '좌회전 ' : (spinX > 0 ? '우회전 ' : '');
 
-        // 최근 12프레임 평균 y속도 & 최저 y속도로 커트 인식 대폭 강화
-        const avgVy = player.vyHist.length > 0
-          ? player.vyHist.reduce((a, b) => a + b, 0) / player.vyHist.length
-          : 0;
-        const minVy = player.vyHist.length > 0 ? Math.min(...player.vyHist) : 0;
+        // 목표 착탄 지점: 무조건 상대 탁구대 안쪽!
+        const targetX = Math.max(-0.78, Math.min(0.78, player.x * 0.45 + (Math.random() - 0.5) * 0.35));
 
-        const isDownSwing = (avgVy < -0.0003) || (player.vy < -0.0004) || (minVy < -0.0025);
-        const isUpSwing = (avgVy > 0.0008) || (player.vy > 0.0010);
-
-        ball.spinX = Math.max(-0.0011, Math.min(0.0011, player.vx * 0.011));
-
-        if (isDownSwing) {
-          // 커트 (백스핀): 느리게 떠서 날아감 (상대 드라이브도 커트로 넘길 수 있게 허용)
+        if (keys.ArrowDown) {
+          // ↓ 커트 (백스핀)
           ball.shotType = 'cut';
-          ball.vz = 0.013;
-          ball.vy = 0.0185;
-          ball.topspin = -0.00032;
-          ball.vx = (ball.x - player.x) * 0.022 + player.vx * 0.035;
+          launchBallToTarget(targetX, 0.65 + Math.random() * 0.15, 0.0135, spinX, -0.00032);
           playSound(420, 280, 0.10, 0.28);
-          showMsg(`커트(백스핀)! ${rt}ms`, '#66d9ff');
-        } else if (isUpSwing || wasDrive) {
-          // 드라이브 (탑스핀)
+          showMsg(`${spinLabel}커트! ${rt}ms`, '#66d9ff');
+        } else if (keys.ArrowUp || wasDrive) {
+          // ↑ 드라이브 (탑스핀) 또는 상대 드라이브 맞받아치기
           ball.shotType = 'drive';
-          ball.vz = wasDrive ? 0.0195 : 0.0185;
-          ball.vy = 0.0155;
-          ball.topspin = 0.00058;
-          ball.vx = (ball.x - player.x) * 0.028 + player.vx * 0.045;
+          const spd = wasDrive ? 0.020 : 0.0185;
+          launchBallToTarget(targetX, 0.72 + Math.random() * 0.16, spd, spinX, 0.00058);
           playSound(880, 180, 0.12, 0.36);
-          if (wasDrive) showMsg(`카운터 드라이브! ${rt}ms`, '#ffd700');
-          else showMsg(`드라이브(탑스핀)! ${rt}ms`, '#ff7b54');
+          if (wasDrive) showMsg(`${spinLabel}카운터 드라이브! ${rt}ms`, '#ffd700');
+          else showMsg(`${spinLabel}드라이브! ${rt}ms`, '#ff7b54');
         } else {
-          // 제자리 클릭: 일반 샷
+          // 방향키 없음: 일반 샷 (좌우 키만 누르면 횡회전 일반 샷)
           ball.shotType = 'normal';
-          ball.vz = 0.016;
-          ball.vy = 0.016;
-          ball.topspin = 0.00018;
-          ball.vx = (ball.x - player.x) * 0.024 + player.vx * 0.03;
+          launchBallToTarget(targetX, 0.70 + Math.random() * 0.16, 0.016, spinX, 0.00018);
           playSound(520, 220, 0.07);
-          showMsg(`GOOD! ${rt}ms`, '#fff');
+          showMsg(spinX !== 0 ? `${spinLabel}스핀! ${rt}ms` : `GOOD! ${rt}ms`, '#fff');
         }
 
         ball.lastHitter = 'player';
@@ -257,7 +292,6 @@ function drawRacket(p, rubberColor, sideColor, isPlayer) {
   const pitch = isPlayer ? (1 - p.swing * 0.35) : (1 - p.swing * 0.25);
   ctx.scale(1, pitch);
 
-  // 나무 손잡이
   const handleW = scale * 0.34;
   const handleH = scale * 1.15;
   ctx.fillStyle = '#c88c50';
@@ -271,13 +305,11 @@ function drawRacket(p, rubberColor, sideColor, isPlayer) {
   ctx.fillStyle = '#8b5a2b';
   ctx.fillRect(-handleW/2 + 2, scale * 0.9, handleW - 4, handleH * 0.12);
 
-  // 옆면 두께
   ctx.fillStyle = sideColor;
   ctx.beginPath();
   ctx.ellipse(0, scale * 0.08, scale * 0.88, scale * 0.95, 0, 0, Math.PI * 2);
   ctx.fill();
 
-  // 원형 러버
   const grad = ctx.createRadialGradient(-scale*0.25, -scale*0.25, scale*0.1, 0, 0, scale*0.95);
   grad.addColorStop(0, isPlayer ? '#ff4a4a' : '#4a4a4a');
   grad.addColorStop(1, rubberColor);
@@ -376,37 +408,30 @@ function update() {
   if (state !== 'playing') return;
   const d = DIFFS[currentDiff];
 
-  // 라켓 자유도
+  // 라켓 이동
   const targetX = Math.max(-1.6, Math.min(1.6, (mx - W / 2) / (W * 0.28)));
   const targetY = Math.max(0.04, Math.min(0.68, 0.04 + (H - my) / H * 0.65));
 
   player.x += (targetX - player.x) * 0.22;
   player.y += (targetY - player.y) * 0.22;
-
   player.vx = player.x - player.px;
-  player.vy = player.y - player.py;
   player.px = player.x;
-  player.py = player.y;
-
-  // 최근 12프레임 y속도 기록
-  player.vyHist.push(player.vy);
-  if (player.vyHist.length > 12) player.vyHist.shift();
 
   if (player.swing > 0) player.swing = Math.max(0, player.swing - 0.12);
   if (ai.swing > 0) ai.swing = Math.max(0, ai.swing - 0.12);
 
-  // AI 서브
+  // AI 서브 (내 탁구대 안에 정확히 안착)
   if (!ball.inPlay && serveTurn === 'ai') {
     aiServeDelay++;
     ai.x += (0 - ai.x) * 0.08;
     if (aiServeDelay > 50) {
       ball.inPlay = true; ball.lastHitter = 'ai'; ball.shotType = 'normal';
       ball.bouncesOnTarget = 0;
-      ball.vz = -(d.aiPower[0] + Math.random() * (d.aiPower[1] - d.aiPower[0]));
-      ball.vx = (Math.random() - 0.5) * 0.010;
-      ball.vy = 0.0155;
-      ball.spinX = (Math.random() - 0.5) * d.aiSpin * 2;
-      ball.topspin = 0.00018;
+      const spd = d.aiPower[0] + Math.random() * (d.aiPower[1] - d.aiPower[0]);
+      const tX = (Math.random() - 0.5) * 1.1;
+      const tZ = 0.16 + Math.random() * 0.18;
+      const spinX = (Math.random() - 0.5) * d.aiSpin * 2;
+      launchBallToTarget(tX, tZ, spd, spinX, 0.00018);
       ai.swing = 1.0;
       aiServeDelay = 0;
       playSound(520, 220, 0.07);
@@ -422,45 +447,27 @@ function update() {
     ball.prevZ = ball.z;
 
     ball.vx += ball.spinX;
-    ball.vy -= (0.00068 + ball.topspin);
+    ball.vy -= (GRAVITY + ball.topspin);
     ball.x += ball.vx;
     ball.y += ball.vy;
     ball.z += ball.vz;
 
-    // 아웃 없음: 좌우/앞뒤 이동 한계를 탁구대 끝 안쪽으로 고정!
-    if (ball.x > TABLE_HALF_W - 0.04) {
-      ball.x = TABLE_HALF_W - 0.04;
-      ball.vx = -Math.abs(ball.vx) * 0.6;
-      ball.spinX = 0;
-    } else if (ball.x < -TABLE_HALF_W + 0.04) {
-      ball.x = -TABLE_HALF_W + 0.04;
-      ball.vx = Math.abs(ball.vx) * 0.6;
-      ball.spinX = 0;
-    }
-
-    // 내가 친 공이 상대 코트 끝(0.96)을 넘어가려 하면 탁구대 끝에 고정시켜 무조건 안쪽에 떨어지게 함
-    if (ball.lastHitter === 'player' && ball.z > 0.96) {
-      ball.z = 0.96;
-      ball.vz = 0;
-      ball.vy = Math.min(ball.vy, -0.01);
-    }
-    // AI가 친 공도 내 코트 끝(0.04)을 넘어가려 하면 고정
-    if (ball.lastHitter === 'ai' && ball.z < 0.04) {
-      ball.z = 0.04;
-      ball.vz = 0;
-      ball.vy = Math.min(ball.vy, -0.01);
-    }
-
-    // 1. 네트 걸림 판정! (친 사람 실점)
+    // 1. 네트 판정 (네트 위에 살짝 걸리는 건 통과!)
     const crossedNet = (ball.prevZ < 0.5 && ball.z >= 0.5) || (ball.prevZ > 0.5 && ball.z <= 0.5);
-    if (crossedNet && ball.y < NET_H + ball.r * 0.5) {
-      playSound(180, 90, 0.14, 0.35);
-      if (ball.lastHitter === 'player') {
-        scorePoint('ai', '네트 걸림! 실점');
-      } else {
-        scorePoint('player', 'AI 네트 걸림! 득점 (+1)');
+    if (crossedNet) {
+      if (ball.y < NET_H * 0.82) {
+        // 네트 하단~중단에 확실히 박힌 경우에만 실점
+        playSound(180, 90, 0.14, 0.35);
+        if (ball.lastHitter === 'player') scorePoint('ai', '네트 걸림! 실점');
+        else scorePoint('player', 'AI 네트 걸림! 득점 (+1)');
+        return;
+      } else if (ball.y < NET_H + ball.r * 0.6) {
+        // 네트 상단에 살짝 걸린 경우: 속도만 살짝 줄이고 넘어감!
+        ball.vz *= 0.90;
+        ball.y = Math.max(ball.y, NET_H + ball.r * 0.3);
+        playSound(380, 240, 0.06, 0.22);
+        showMsg('네트 스침!', '#ffd700');
       }
-      return;
     }
 
     // 2. 탁구대 바운드 판정
@@ -471,7 +478,6 @@ function update() {
 
       if (ball.lastHitter === 'player' && ball.z > 0.5) {
         ball.bouncesOnTarget++;
-        // AI가 끝내 못 받고 내 공이 상대 코트에 2번 바운드되면 내 득점!
         if (ball.bouncesOnTarget >= 2) {
           scorePoint('player', 'AI 놓침! 득점 (+1)');
           return;
@@ -481,7 +487,6 @@ function update() {
         if (ball.bouncesOnTarget === 1 && hitWindowStart === 0) {
           hitWindowStart = performance.now();
         }
-        // 내가 못 받고 내 코트에 2번 바운드되면 실점!
         if (ball.bouncesOnTarget >= 2) {
           scorePoint('ai', '투바운드! 실점');
           return;
@@ -490,16 +495,14 @@ function update() {
     }
 
     // 3. 플레이어 라켓 자동 리턴 (일반/커트만 가능, 드라이브는 클릭 필수)
-    if (ball.lastHitter === 'ai' && ball.bouncesOnTarget >= 1 && ball.z <= 0.14 && ball.z >= 0.0 && Math.abs(ball.x - player.x) < 0.28) {
+    if (ball.lastHitter === 'ai' && ball.bouncesOnTarget >= 1 && ball.z <= 0.16 && ball.z >= -0.04 && Math.abs(ball.x - player.x) < 0.28) {
       if (ball.shotType === 'drive') {
         scorePoint('ai', '블록 실패! 클릭해서 치세요!');
         return;
       } else {
-        ball.vz = 0.016;
-        ball.vx = (ball.x - player.x) * 0.024 + player.vx * 0.035;
-        ball.spinX = player.vx * 0.005;
-        ball.topspin = 0.00018;
-        ball.vy = 0.0155;
+        const tX = Math.max(-0.78, Math.min(0.78, player.x * 0.45 + (Math.random() - 0.5) * 0.3));
+        const spinX = getPlayerShotSpin();
+        launchBallToTarget(tX, 0.72 + Math.random() * 0.14, 0.016, spinX, 0.00018);
         ball.lastHitter = 'player';
         ball.bouncesOnTarget = 0;
         ball.shotType = 'normal';
@@ -509,21 +512,23 @@ function update() {
       }
     }
 
-    // 4. AI 이동 & 타격
+    // 4. AI 이동 & 타격 (항상 내 탁구대 안에 정확히 안착)
     const aiTarget = ball.vz > 0 ? ball.x : 0;
     if (ai.x < aiTarget - 0.03) ai.x += d.aiSpeed;
     else if (ai.x > aiTarget + 0.03) ai.x -= d.aiSpeed;
     ai.x = Math.max(-TABLE_HALF_W, Math.min(TABLE_HALF_W, ai.x));
 
-    if (ball.lastHitter === 'player' && ball.bouncesOnTarget >= 1 && ball.z >= 0.85 && Math.abs(ball.x - ai.x) < 0.30) {
+    if (ball.lastHitter === 'player' && ball.bouncesOnTarget >= 1 && ball.z >= 0.80 && Math.abs(ball.x - ai.x) < 0.30) {
       const doesDrive = Math.random() < d.driveChance;
       ball.shotType = doesDrive ? 'drive' : 'normal';
       const baseP = d.aiPower[0] + Math.random() * (d.aiPower[1] - d.aiPower[0]);
-      ball.vz = -(doesDrive ? baseP * 1.15 : baseP);
-      ball.vx = (ball.x - ai.x) * 0.025 + (Math.random() - 0.5) * 0.009;
-      ball.spinX = (Math.random() - 0.5) * d.aiSpin * (doesDrive ? 2.2 : 1.5);
-      ball.topspin = doesDrive ? 0.00045 : 0.00018;
-      ball.vy = doesDrive ? 0.015 : 0.0155;
+      const spd = doesDrive ? baseP * 1.15 : baseP;
+      const tX = (Math.random() - 0.5) * 1.3;
+      const tZ = 0.15 + Math.random() * 0.22;
+      const spinX = (Math.random() - 0.5) * d.aiSpin * (doesDrive ? 2.2 : 1.5);
+      const topspin = doesDrive ? 0.00048 : 0.00018;
+
+      launchBallToTarget(tX, tZ, spd, spinX, topspin);
       ball.lastHitter = 'ai';
       ball.bouncesOnTarget = 0;
       ai.swing = 1.0;
@@ -532,6 +537,13 @@ function update() {
         playSound(700, 140, 0.14, 0.3);
         showMsg('상대 드라이브! 바운드 후 클릭!', '#ff5a5a');
       } else playSound(520, 220, 0.07);
+    }
+
+    // 5. 공을 끝내 못 받아 뒤로 지나간 경우 (득실 판정)
+    if (ball.z < -0.15) {
+      scorePoint('ai', '놓침! 실점');
+    } else if (ball.z > 1.15) {
+      scorePoint('player', 'AI 놓침! 득점 (+1)');
     }
   }
 }
@@ -604,6 +616,7 @@ function draw() {
     return;
   }
 
+  // 스코어 & 난이도
   ctx.textAlign = 'center';
   ctx.fillStyle = '#fff'; ctx.font = 'bold 40px Malgun Gothic';
   ctx.fillText(`${aiScore}  :  ${playerScore}`, W/2, 50);
@@ -612,6 +625,15 @@ function draw() {
   ctx.fillStyle = '#b4c8dc'; ctx.textAlign = 'left';
   ctx.fillText(`난이도: ${DIFFS[currentDiff].name}`, 28, 38);
 
+  // 현재 입력 중인 구질(방향키) 표시기
+  const spinTxt = keys.ArrowLeft ? '좌회전 ' : (keys.ArrowRight ? '우회전 ' : '');
+  const shotTxt = keys.ArrowUp ? '드라이브(↑)' : (keys.ArrowDown ? '커트(↓)' : '일반');
+  const indicatorColor = keys.ArrowUp ? '#ff7b54' : (keys.ArrowDown ? '#66d9ff' : '#e0e8f5');
+  ctx.fillStyle = 'rgba(0,0,0,0.45)';
+  ctx.fillRect(24, H - 78, 220, 42);
+  ctx.fillStyle = indicatorColor; ctx.font = 'bold 18px Malgun Gothic';
+  ctx.fillText(`대기 구질: ${spinTxt}${shotTxt}`, 36, H - 51);
+
   if (feedbackTimer > 0) {
     ctx.textAlign = 'center'; ctx.fillStyle = feedbackColor; ctx.font = 'bold 28px Malgun Gothic';
     ctx.fillText(feedback, W/2, 138);
@@ -619,7 +641,7 @@ function draw() {
   }
 
   ctx.textAlign = 'center'; ctx.fillStyle = '#ffd8a8'; ctx.font = '15px Malgun Gothic';
-  ctx.fillText('아래로 내리며 클릭: 커트(파랑) / 위로 올리며 클릭: 드라이브(빨강) / 제자리 클릭: 일반 / 네트·투바운드=실점!', W/2, H - 18);
+  ctx.fillText('방향키 + 클릭 → ↑: 드라이브(빨강) / ↓: 커트(파랑) / ←·→: 횡회전 커브!', W/2, H - 16);
 
   if (state === 'gameover') {
     ctx.fillStyle = 'rgba(0,0,0,0.72)'; ctx.fillRect(0, 0, W, H);
