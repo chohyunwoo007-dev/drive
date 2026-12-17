@@ -1,7 +1,7 @@
 import streamlit as st
 import streamlit.components.v1 as components
 
-st.set_page_config(page_title="맛드라이브 3D: 반응속도 탁구", layout="centered")
+st.set_page_config(page_title="맛드라이브 3D: 반응속도 탁구", layout="wide")
 st.title("맛드라이브 3D: 반응속도 탁구")
 
 game_html = """
@@ -31,7 +31,7 @@ game_html = """
 </style>
 </head>
 <body>
-<canvas id="game" width="760" height="600"></canvas>
+<canvas id="game" width="960" height="680"></canvas>
 <script>
 const canvas = document.getElementById('game');
 const ctx = canvas.getContext('2d');
@@ -59,18 +59,19 @@ function playSound(freqStart, freqEnd, duration, vol = 0.25) {
   osc.stop(now + duration);
 }
 
-// 3D -> 2D 원근 투영 (내 쪽 탁구대 끝선까지 완전히 보이도록 시점 확장)
+// 3D -> 2D 원근 투영 (탁구대 전체가 여유롭게 보이도록 카메라를 훨씬 뒤로 배치)
 const TABLE_HALF_W = 1.0;
 const TABLE_LEN = 1.0;
+const NET_H = 0.14;
 
 function project(x, y, z) {
-  const camZ = -1.42;  // 훨씬 뒤로 빼서 내 코트 전체 노출
-  const camY = 1.05;   // 위에서 내려다보는 각도
-  const fov = 560;
-  const dist = Math.max(0.25, z - camZ);
+  const camZ = -1.95;  // 아주 뒤쪽에서 촬영 -> 내 쪽 끝선까지 넉넉하게 보임
+  const camY = 1.25;   // 위에서 내려다보는 각도
+  const fov = 720;
+  const dist = Math.max(0.3, z - camZ);
   const scale = fov / dist;
   const sx = W / 2 + x * scale;
-  const sy = H * 0.14 + (camY - y) * scale;
+  const sy = H * 0.10 + (camY - y) * scale;
   return { x: sx, y: sy, s: scale };
 }
 
@@ -88,13 +89,17 @@ let feedback = '', feedbackColor = '#fff', feedbackTimer = 0;
 let hitWindowStart = 0, aiServeDelay = 0;
 
 let mx = W / 2, my = H * 0.72;
-const player = { x: 0, y: 0.22, z: 0.0, vx: 0, vy: 0, px: 0, py: 0.22, swing: 0 };
+const player = {
+  x: 0, y: 0.22, z: 0.0,
+  vx: 0, vy: 0, px: 0, py: 0.22,
+  swing: 0,
+  vyHist: [] // 최근 y축 이동 속도 기록 (커트 인식률 대폭 개선용)
+};
 const ai = { x: 0, y: 0.22, z: 1.0, swing: 0 };
 
-// ball.spinX: 좌우 커브(사이드스핀)
-// ball.topspin: >0 이면 탑스핀(아래로 꽂힘), <0 이면 백스핀/커트(위로 뜸)
 const ball = {
   x: 0, y: 0.26, z: 0.1,
+  prevZ: 0.1,
   vx: 0, vy: 0, vz: 0,
   spinX: 0, topspin: 0,
   r: 0.034, inPlay: false, lastHitter: null,
@@ -104,9 +109,9 @@ const ball = {
 };
 
 const btns = [
-  { key: 'easy', label: '초급 (EASY)', x: W/2 - 125, y: 260, w: 250, h: 56, color: '#2878d2' },
-  { key: 'normal', label: '중급 (NORMAL)', x: W/2 - 125, y: 330, w: 250, h: 56, color: '#dc821e' },
-  { key: 'hard', label: '고급 (HARD)', x: W/2 - 125, y: 400, w: 250, h: 56, color: '#c83232' }
+  { key: 'easy', label: '초급 (EASY)', x: W/2 - 135, y: 300, w: 270, h: 60, color: '#2878d2' },
+  { key: 'normal', label: '중급 (NORMAL)', x: W/2 - 135, y: 375, w: 270, h: 60, color: '#dc821e' },
+  { key: 'hard', label: '고급 (HARD)', x: W/2 - 135, y: 450, w: 270, h: 60, color: '#c83232' }
 ];
 
 function resetBall(server) {
@@ -116,6 +121,7 @@ function resetBall(server) {
   ball.inPlay = false; ball.lastHitter = null; ball.shotType = 'normal'; ball.trail = [];
   ball.bouncesOnTarget = 0;
   ball.z = server === 'player' ? 0.12 : 0.88;
+  ball.prevZ = ball.z;
 }
 
 function showMsg(txt, color) {
@@ -168,51 +174,53 @@ canvas.addEventListener('mousedown', () => {
     if (!ball.inPlay && serveTurn === 'player') {
       ball.inPlay = true; ball.lastHitter = 'player'; ball.shotType = 'normal';
       ball.bouncesOnTarget = 0;
-      ball.vz = 0.015;
-      ball.vx = player.x * 0.014 + player.vx * 0.04;
-      ball.vy = 0.014;
-      ball.spinX = player.vx * 0.006; // 서브에도 좌우 스핀 적용
+      ball.vz = 0.0155;
+      ball.vx = player.x * 0.012 + player.vx * 0.04;
+      ball.vy = 0.0165; // 네트를 넉넉히 넘어가도록 높이 보정
+      ball.spinX = player.vx * 0.006;
       ball.topspin = 0;
       playSound(520, 220, 0.07); showMsg('서브!', '#fff');
       return;
     }
 
-    // 2. 랠리 중 타격 (내 코트에 1번 바운드 후에만 가능)
-    if (ball.inPlay && ball.lastHitter === 'ai' && ball.z < 0.42) {
+    // 2. 랠리 중 타격 (내 코트에 1번 바운드 후)
+    if (ball.inPlay && ball.lastHitter === 'ai' && ball.z < 0.45) {
       if (ball.bouncesOnTarget < 1) {
         showMsg('노바운드! 바운드 후 치세요!', '#ffaa33');
         return;
       }
       const dx = Math.abs(ball.x - player.x);
       const dy = Math.abs(ball.y - player.y);
-      if (dx < 0.42 && dy < 0.45) {
+      if (dx < 0.48 && dy < 0.50) {
         const rt = hitWindowStart > 0 ? Math.floor(performance.now() - hitWindowStart) : 500;
         const wasDrive = ball.shotType === 'drive';
 
-        // 스윙 방향 분석: player.vy > 0 (위로 올림 = 드라이브), player.vy < 0 (아래로 내림 = 커트)
-        const isUpSwing = player.vy > 0.004;
-        const isDownSwing = player.vy < -0.004;
+        // 최근 8프레임의 평균 y속도로 스윙 방향 판별 (커트 인식률 개선)
+        const avgVy = player.vyHist.length > 0
+          ? player.vyHist.reduce((a, b) => a + b, 0) / player.vyHist.length
+          : 0;
+        const isDownSwing = avgVy < -0.0012 || player.vy < -0.0015;
+        const isUpSwing = avgVy > 0.0012 || player.vy > 0.0015;
 
-        // 좌우 스윙(횡회전): 스윙한 방향대로 휘게 설정
         ball.spinX = Math.max(-0.0012, Math.min(0.0012, player.vx * 0.012));
 
         if (isDownSwing && !wasDrive) {
           // 커트 (백스핀): 느리게 떠서 날아감
           ball.shotType = 'cut';
           ball.vz = 0.0135;
-          ball.vy = 0.0175;
-          ball.topspin = -0.00038; // 공이 뜨는 힘(양력)
-          ball.vx = (ball.x - player.x) * 0.028 + player.vx * 0.04;
+          ball.vy = 0.0195;
+          ball.topspin = -0.00038;
+          ball.vx = (ball.x - player.x) * 0.025 + player.vx * 0.04;
           playSound(420, 280, 0.10, 0.28);
           showMsg(`커트(백스핀)! ${rt}ms`, '#66d9ff');
         } else {
-          // 드라이브 (탑스핀): 위로 올리거나 클릭 시 발동, 상대 코트에 강하게 꽂힘!
+          // 드라이브 (탑스핀)
           ball.shotType = 'drive';
           const speed = wasDrive ? 0.020 : (isUpSwing ? 0.0195 : 0.018);
           ball.vz = speed;
-          ball.vy = 0.0135;        // 적당히 넘어가고
-          ball.topspin = 0.00058;  // 강한 탑스핀으로 아래로 팍 꽂힘!
-          ball.vx = (ball.x - player.x) * 0.032 + player.vx * 0.055;
+          ball.vy = 0.0158;        // 네트를 넘긴 뒤
+          ball.topspin = 0.00058;  // 강한 탑스핀으로 상대 코트에 꽂힘
+          ball.vx = (ball.x - player.x) * 0.030 + player.vx * 0.05;
           playSound(880, 180, 0.12, 0.36);
           if (wasDrive) showMsg(`카운터 드라이브! ${rt}ms`, '#ffd700');
           else showMsg(`드라이브(탑스핀)! ${rt}ms`, '#ff7b54');
@@ -229,7 +237,7 @@ canvas.addEventListener('mousedown', () => {
 // 3D 탁구채 그리기
 function drawRacket(p, rubberColor, sideColor, isPlayer) {
   const pos = project(p.x, p.y, p.z);
-  const scale = pos.s * 0.115;
+  const scale = pos.s * 0.125;
   ctx.save();
   ctx.translate(pos.x, pos.y);
 
@@ -284,8 +292,8 @@ function drawTable3D() {
   // 탁구대 아래 그림자
   ctx.fillStyle = '#080b12';
   ctx.beginPath();
-  ctx.moveTo(fl.x - 10, fl.y + 32);
-  ctx.lineTo(fr.x + 10, fr.y + 32);
+  ctx.moveTo(fl.x - 10, fl.y + 34);
+  ctx.lineTo(fr.x + 10, fr.y + 34);
   ctx.lineTo(br.x + 10, br.y + 12);
   ctx.lineTo(bl.x - 10, bl.y + 12);
   ctx.closePath();
@@ -296,8 +304,8 @@ function drawTable3D() {
   ctx.beginPath();
   ctx.moveTo(fl.x, fl.y);
   ctx.lineTo(fr.x, fr.y);
-  ctx.lineTo(fr.x, fr.y + 16);
-  ctx.lineTo(fl.x, fl.y + 16);
+  ctx.lineTo(fr.x, fr.y + 18);
+  ctx.lineTo(fl.x, fl.y + 18);
   ctx.closePath();
   ctx.fill();
 
@@ -331,8 +339,8 @@ function drawTable3D() {
 function drawNet3D() {
   const nlB = project(-TABLE_HALF_W - 0.08, 0, 0.5);
   const nrB = project(TABLE_HALF_W + 0.08, 0, 0.5);
-  const nlT = project(-TABLE_HALF_W - 0.08, 0.14, 0.5);
-  const nrT = project(TABLE_HALF_W + 0.08, 0.14, 0.5);
+  const nlT = project(-TABLE_HALF_W - 0.08, NET_H, 0.5);
+  const nrT = project(TABLE_HALF_W + 0.08, NET_H, 0.5);
 
   ctx.fillStyle = 'rgba(220, 230, 245, 0.30)';
   ctx.beginPath();
@@ -362,17 +370,21 @@ function update() {
   if (state !== 'playing') return;
   const d = DIFFS[currentDiff];
 
-  // 마우스 감도 하향 + 부드러운 보간(Lerp)으로 묵직하게 제어
-  const targetX = Math.max(-1.25, Math.min(1.25, (mx - W / 2) / (W * 0.34)));
-  const targetY = Math.max(0.06, Math.min(0.45, 0.06 + (H - my) / H * 0.42));
+  // 라켓 자유도 대폭 확대 (코트 바깥쪽 좌우, 높은 타점/낮은 타점까지 자유롭게)
+  const targetX = Math.max(-1.6, Math.min(1.6, (mx - W / 2) / (W * 0.28)));
+  const targetY = Math.max(0.04, Math.min(0.68, 0.04 + (H - my) / H * 0.65));
 
-  player.x += (targetX - player.x) * 0.16; // 0.16: 감도/속도 안정화
-  player.y += (targetY - player.y) * 0.16;
+  player.x += (targetX - player.x) * 0.22;
+  player.y += (targetY - player.y) * 0.22;
 
   player.vx = player.x - player.px;
   player.vy = player.y - player.py;
   player.px = player.x;
   player.py = player.y;
+
+  // 최근 y속도 기록 (커트 인식률 개선)
+  player.vyHist.push(player.vy);
+  if (player.vyHist.length > 8) player.vyHist.shift();
 
   if (player.swing > 0) player.swing = Math.max(0, player.swing - 0.12);
   if (ai.swing > 0) ai.swing = Math.max(0, ai.swing - 0.12);
@@ -386,7 +398,7 @@ function update() {
       ball.bouncesOnTarget = 0;
       ball.vz = -(d.aiPower[0] + Math.random() * (d.aiPower[1] - d.aiPower[0]));
       ball.vx = (Math.random() - 0.5) * 0.012;
-      ball.vy = 0.0145;
+      ball.vy = 0.0165;
       ball.spinX = (Math.random() - 0.5) * d.aiSpin * 2;
       ball.topspin = 0;
       ai.swing = 1.0;
@@ -401,14 +413,27 @@ function update() {
       if (ball.trail.length > 9) ball.trail.shift();
     } else ball.trail = [];
 
-    // 횡회전(사이드스핀) + 탑스핀/백스핀 물리 적용
+    ball.prevZ = ball.z;
+
     ball.vx += ball.spinX;
-    ball.vy -= (0.00068 + ball.topspin); // 탑스핀이면 더 빠르게 아래로 꽂힘!
+    ball.vy -= (0.00068 + ball.topspin);
     ball.x += ball.vx;
     ball.y += ball.vy;
     ball.z += ball.vz;
 
-    // 탁구대 바운드 & 룰 판정
+    // 1. 네트 걸림 판정! (z = 0.5를 통과할 때 높이가 NET_H 미만이면 친 사람 실점)
+    const crossedNet = (ball.prevZ < 0.5 && ball.z >= 0.5) || (ball.prevZ > 0.5 && ball.z <= 0.5);
+    if (crossedNet && Math.abs(ball.x) <= TABLE_HALF_W + 0.08 && ball.y < NET_H + ball.r * 0.6) {
+      playSound(180, 90, 0.14, 0.35);
+      if (ball.lastHitter === 'player') {
+        scorePoint('ai', '네트 걸림! 실점');
+      } else {
+        scorePoint('player', 'AI 네트 걸림! 득점 (+1)');
+      }
+      return;
+    }
+
+    // 2. 탁구대 바운드 & 룰 판정
     if (ball.y <= ball.r && ball.z >= 0 && ball.z <= 1 && Math.abs(ball.x) <= TABLE_HALF_W + 0.06) {
       ball.y = ball.r;
       ball.vy = Math.abs(ball.vy) * 0.78;
@@ -424,16 +449,16 @@ function update() {
       }
     }
 
-    // 플레이어 라켓 자동 리턴 (일반/커트 공만 가능, 드라이브는 클릭 필수)
-    if (ball.lastHitter === 'ai' && ball.bouncesOnTarget >= 1 && ball.z <= 0.08 && ball.z >= -0.05 && Math.abs(ball.x - player.x) < 0.25) {
+    // 3. 플레이어 라켓 자동 리턴 (일반/커트만 가능, 드라이브는 클릭 필수)
+    if (ball.lastHitter === 'ai' && ball.bouncesOnTarget >= 1 && ball.z <= 0.09 && ball.z >= -0.05 && Math.abs(ball.x - player.x) < 0.28) {
       if (ball.shotType === 'drive') {
         scorePoint('ai', '블록 실패! 클릭해서 치세요!');
       } else {
         ball.vz = 0.0165;
-        ball.vx = (ball.x - player.x) * 0.028 + player.vx * 0.04;
+        ball.vx = (ball.x - player.x) * 0.025 + player.vx * 0.04;
         ball.spinX = player.vx * 0.006;
         ball.topspin = 0;
-        ball.vy = 0.0145;
+        ball.vy = 0.0165;
         ball.lastHitter = 'player';
         ball.bouncesOnTarget = 0;
         ball.shotType = 'normal';
@@ -443,7 +468,7 @@ function update() {
       }
     }
 
-    // AI 이동 & 타격 (AI 코트에 바운드된 후)
+    // 4. AI 이동 & 타격 (AI 코트 바운드 후)
     const aiTarget = ball.vz > 0 ? ball.x : 0;
     if (ai.x < aiTarget - 0.03) ai.x += d.aiSpeed;
     else if (ai.x > aiTarget + 0.03) ai.x -= d.aiSpeed;
@@ -457,7 +482,7 @@ function update() {
       ball.vx = (ball.x - ai.x) * 0.028 + (Math.random() - 0.5) * 0.010;
       ball.spinX = (Math.random() - 0.5) * d.aiSpin * (doesDrive ? 2.5 : 1.5);
       ball.topspin = doesDrive ? 0.00045 : 0;
-      ball.vy = doesDrive ? 0.0135 : 0.0145;
+      ball.vy = doesDrive ? 0.0155 : 0.0165;
       ball.lastHitter = 'ai';
       ball.bouncesOnTarget = 0;
       ai.swing = 1.0;
@@ -468,14 +493,14 @@ function update() {
       } else playSound(520, 220, 0.07);
     }
 
-    // 득실 판정
+    // 5. 아웃 / 득실 판정
     if (ball.z < -0.25) {
       if (ball.lastHitter === 'ai' && ball.bouncesOnTarget === 0) scorePoint('player', 'AI 아웃! (+1)');
       else scorePoint('ai');
     } else if (ball.z > 1.25) {
       if (ball.lastHitter === 'player' && ball.bouncesOnTarget === 0) scorePoint('ai', '아웃! (상대 코트 미바운드)');
       else scorePoint('player');
-    } else if (Math.abs(ball.x) > 1.55 || ball.y < -0.25) {
+    } else if (Math.abs(ball.x) > 1.65 || ball.y < -0.25) {
       scorePoint(ball.lastHitter === 'player' ? 'ai' : 'player', '아웃!');
     }
   }
@@ -495,7 +520,6 @@ function draw() {
     ctx.ellipse(sh.x, sh.y, shR, shR * 0.4, 0, 0, Math.PI * 2);
     ctx.fill();
 
-    // 구질별 잔상 (드라이브: 빨강, 커트: 파랑)
     if (ball.shotType !== 'normal' && ball.inPlay) {
       const rgb = ball.shotType === 'drive' ? '255, 65, 40' : '80, 200, 255';
       ball.trail.forEach((t, i) => {
@@ -533,46 +557,46 @@ function draw() {
   if (state === 'menu') {
     ctx.fillStyle = 'rgba(0,0,0,0.62)';
     ctx.fillRect(0, 0, W, H);
-    ctx.fillStyle = '#ffd700'; ctx.font = 'bold 40px Malgun Gothic'; ctx.textAlign = 'center';
-    ctx.fillText('맛드라이브 3D 탁구', W/2, 165);
-    ctx.fillStyle = '#e0e8f5'; ctx.font = '20px Malgun Gothic';
-    ctx.fillText('난이도를 선택하세요', W/2, 215);
+    ctx.fillStyle = '#ffd700'; ctx.font = 'bold 44px Malgun Gothic'; ctx.textAlign = 'center';
+    ctx.fillText('맛드라이브 3D 탁구', W/2, 185);
+    ctx.fillStyle = '#e0e8f5'; ctx.font = '22px Malgun Gothic';
+    ctx.fillText('난이도를 선택하세요', W/2, 240);
     for (const b of btns) {
       ctx.fillStyle = b.color;
       ctx.fillRect(b.x, b.y, b.w, b.h);
       ctx.strokeStyle = '#fff'; ctx.lineWidth = 2.5;
       ctx.strokeRect(b.x, b.y, b.w, b.h);
-      ctx.fillStyle = '#fff'; ctx.font = 'bold 20px Malgun Gothic';
-      ctx.fillText(b.label, W/2, b.y + 35);
+      ctx.fillStyle = '#fff'; ctx.font = 'bold 22px Malgun Gothic';
+      ctx.fillText(b.label, W/2, b.y + 37);
     }
     ctx.fillStyle = '#ffd700';
-    ctx.beginPath(); ctx.arc(mx, my, 5, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.arc(mx, my, 6, 0, Math.PI * 2); ctx.fill();
     return;
   }
 
   ctx.textAlign = 'center';
-  ctx.fillStyle = '#fff'; ctx.font = 'bold 38px Malgun Gothic';
-  ctx.fillText(`${aiScore}  :  ${playerScore}`, W/2, 46);
-  ctx.fillStyle = '#ffd700'; ctx.font = '16px Malgun Gothic';
-  ctx.fillText(serveTurn === 'player' ? '서브: 나 (클릭)' : '서브: AI', W/2, 72);
+  ctx.fillStyle = '#fff'; ctx.font = 'bold 40px Malgun Gothic';
+  ctx.fillText(`${aiScore}  :  ${playerScore}`, W/2, 50);
+  ctx.fillStyle = '#ffd700'; ctx.font = '18px Malgun Gothic';
+  ctx.fillText(serveTurn === 'player' ? '서브: 나 (클릭)' : '서브: AI', W/2, 78);
   ctx.fillStyle = '#b4c8dc'; ctx.textAlign = 'left';
-  ctx.fillText(`난이도: ${DIFFS[currentDiff].name}`, 24, 34);
+  ctx.fillText(`난이도: ${DIFFS[currentDiff].name}`, 28, 38);
 
   if (feedbackTimer > 0) {
-    ctx.textAlign = 'center'; ctx.fillStyle = feedbackColor; ctx.font = 'bold 26px Malgun Gothic';
-    ctx.fillText(feedback, W/2, 128);
+    ctx.textAlign = 'center'; ctx.fillStyle = feedbackColor; ctx.font = 'bold 28px Malgun Gothic';
+    ctx.fillText(feedback, W/2, 138);
     feedbackTimer--;
   }
 
-  ctx.textAlign = 'center'; ctx.fillStyle = '#ffd8a8'; ctx.font = '13px Malgun Gothic';
-  ctx.fillText('위로 올리며 클릭: 드라이브(빨강·꽂힘) / 아래로 내리며 클릭: 커트(파랑·뜸) / 좌우 스윙: 커브!', W/2, H - 16);
+  ctx.textAlign = 'center'; ctx.fillStyle = '#ffd8a8'; ctx.font = '15px Malgun Gothic';
+  ctx.fillText('위로 올리며 클릭: 드라이브(빨강) / 아래로 내리며 클릭: 커트(파랑) / 좌우 스윙: 커브 / 네트 걸림=실점!', W/2, H - 18);
 
   if (state === 'gameover') {
     ctx.fillStyle = 'rgba(0,0,0,0.72)'; ctx.fillRect(0, 0, W, H);
-    ctx.fillStyle = '#ffd700'; ctx.font = 'bold 42px Malgun Gothic';
+    ctx.fillStyle = '#ffd700'; ctx.font = 'bold 44px Malgun Gothic';
     ctx.fillText(winnerText, W/2, H/2 - 20);
-    ctx.fillStyle = '#fff'; ctx.font = '20px Malgun Gothic';
-    ctx.fillText('클릭하여 난이도 선택으로 돌아가기', W/2, H/2 + 30);
+    ctx.fillStyle = '#fff'; ctx.font = '22px Malgun Gothic';
+    ctx.fillText('클릭하여 난이도 선택으로 돌아가기', W/2, H/2 + 32);
   }
 }
 
@@ -587,4 +611,4 @@ loop();
 </html>
 """
 
-components.html(game_html, height=620)
+components.html(game_html, height=710)
